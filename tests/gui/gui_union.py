@@ -74,7 +74,9 @@ def run(screenshots=False):
     doc.undo(); flush(); b = doc.getObject(second_name)
 
     # Typing J in an editor must not merge selected shapes.
-    select_faces(); edit = QtWidgets.QLineEdit(main); edit.show(); key(edit)
+    # FreeCAD gives the view the focus shortly after a selection; let it do so first.
+    select_faces(); QtTest.QTest.qWait(300); flush()
+    edit = QtWidgets.QLineEdit(main); edit.show(); key(edit)
     assert edit.text() == 'j' and len(doc.Objects) == 2
     edit.close(); edit.deleteLater(); flush()
 

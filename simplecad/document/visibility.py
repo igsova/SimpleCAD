@@ -35,7 +35,8 @@ def hidden_faces(obj):
     if shape.isNull():
         return set()
     cached = _cache.get(key)
-    if cached and cached[0] == raw and shape.isSame(cached[1]):
+    # The signature ignores where the shape is placed.
+    if cached and cached[0] == raw and shape.isPartner(cached[1]) and shape.Orientation == cached[1].Orientation:
         return set(cached[2])
     try:
         state = json.loads(raw)
@@ -78,11 +79,14 @@ def hidden_elements(shape, faces):
 
 
 def object_hidden_elements(obj, hidden):
-    """hidden_elements for an object's current shape, kept until either changes."""
+    """hidden_elements for an object's current shape, kept until either changes.
+
+    Moving the shape keeps its element numbers.
+    """
     key = (obj.Document.Name, obj.Name)
     shape = obj.Shape
     cached = _elements.get(key)
-    if cached and cached[0] == hidden and shape.isSame(cached[1]):
+    if cached and cached[0] == hidden and shape.isPartner(cached[1]):
         return cached[2]
     result = hidden_elements(shape, hidden)
     _elements[key] = (frozenset(hidden), shape, result)

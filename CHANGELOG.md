@@ -3,6 +3,22 @@
 Notable changes to SimpleCAD. Restart FreeCAD after updating to load new
 commands, and reconnect an MCP client to refresh its tool list.
 
+## Unreleased
+
+### Fixed
+
+- Complex models no longer slow the window down while nothing is happening.
+  Background checks ran twice a second and took longer the more parts, faces
+  or painted faces a model had: with 80 parts open, or one face of a very
+  dense part coloured, they kept FreeCAD busy all the time. They now look only
+  at what changed.
+- The 3D view is no longer redrawn twice a second while idle.
+- Moving, selecting and painting parts of complex models responds sooner.
+  Selecting a face of a part with thousands of faces no longer freezes the
+  window while the **Faces** panel lists them.
+- A command used right after selecting something is no longer sometimes
+  ignored because its button had not caught up with the selection.
+
 ## 0.40.0
 
 ### Added

@@ -25,7 +25,9 @@ import FreeCADGui as Gui
 import Part
 from pivy import coin
 
+from ..document import appearance
 from . import surface_display
+from .polling import Rotation
 from .qt import QtCore, QtWidgets
 
 VIEW_PATH = "User parameter:BaseApp/Preferences/View"
@@ -116,6 +118,12 @@ def unpack(value):
 
 def close(first, second):
     return all(abs(a-b) < TOLERANCE for a, b in zip(first, second))
+
+
+def same(current, ours):
+    """Whether a native field holds our value. Coin keeps single-precision floats:
+    an exact comparison never matches 0.2, and rewriting it redraws the view."""
+    return close(current, ours) if isinstance(ours, tuple) else abs(current - ours) < TOLERANCE
 
 
 def freecad_background(params):
@@ -489,8 +497,7 @@ class ViewRecord:
         current = tuple(current.getValue()) if hasattr(current, "getValue") else current
         ours = tuple(value) if isinstance(value, tuple) else value
         entry = next((entry for entry in self.native if entry[0] == node and entry[1] == name), None)
-        same = close(current, ours) if isinstance(ours, tuple) else current == ours
-        if same:
+        if same(current, ours):
             return
         if entry is None:
             self.native.append([node, name, current, ours])
@@ -530,7 +537,7 @@ class ViewRecord:
             field = node.getField(name)
             current = field.getValue()
             current = tuple(current.getValue()) if hasattr(current, "getValue") else current
-            if (close(current, ours) if isinstance(ours, tuple) else current == ours):
+            if same(current, ours):
                 field.setValue(previous)
         self.forget()
         if not alive(self.view):
@@ -614,7 +621,14 @@ class Recolour:
         node.ref()  # borrowed from a view provider, which an Undo can delete first
         self.node = node
         self.ours = self.native = None
-        self.sensor = coin.SoFieldSensor(lambda *unused: changed(), None)
+        self.applied = None
+
+        def touched(*unused):
+            self.applied = None
+            changed()
+        self.sensor = coin.SoFieldSensor(touched, None)
+        # Immediate: a refresh in the same turn must already see the change.
+        self.sensor.setPriority(0)
         self.sensor.attach(node.diffuseColor)
 
     def write(self, colour):
@@ -625,6 +639,9 @@ class Recolour:
             self.sensor.attach(self.node.diffuseColor)
 
     def apply(self, native, colour):
+        if self.applied == (native, colour):
+            return  # Nothing was written since; reading the material is slow.
+        self.applied = native, colour
         current = colour_of(self.node.diffuseColor)
         if current is None:
             return
@@ -779,17 +796,8 @@ class FaceHighlight:
 
 
 def materials(root):
-    found = {"LineMaterial": [], "PointMaterial": [], "ShapeMaterial": []}
-    def visit(node):
-        if isinstance(node, coin.SoMaterial):
-            nodes = found.get(str(node.getName()))
-            if nodes is not None and not any(node == old for old in nodes):
-                nodes.append(node)
-        elif hasattr(node, "getNumChildren"):
-            for index in range(node.getNumChildren()):
-                visit(node.getChild(index))
-    visit(root)
-    return found
+    return {name: [node for node in appearance.named_nodes(root, name) if isinstance(node, coin.SoMaterial)]
+            for name in ("LineMaterial", "PointMaterial", "ShapeMaterial")}
 
 
 class ViewportStyle(QtCore.QObject):
@@ -808,7 +816,11 @@ class ViewportStyle(QtCore.QObject):
         # Covers new views, recreated cameras and FreeCAD reapplying its lights.
         self.fallback = QtCore.QTimer(self)
         self.fallback.setInterval(500)
-        self.fallback.timeout.connect(self.refresh)
+        self.fallback.timeout.connect(self.poll)
+        self.stale = True  # an object, colour or preference changed since the last styling
+        self.rotation = Rotation()
+        self.modes = {}
+        self.defaults = None
         # Hover and selection change outside scene traversals only after a turn.
         self.highlight_pending = QtCore.QTimer(self)
         self.highlight_pending.setSingleShot(True)
@@ -886,8 +898,12 @@ class ViewportStyle(QtCore.QObject):
         return EDGE if self.active() and any(close(colour, default) for default in defaults) else colour
 
     def schedule(self, *unused):
+        self.stale = True
         if self.running and not self.pending.isActive():
             self.pending.start(0)
+
+    def slotChangedObject(self, obj, prop):
+        self.stale = True  # A recompute or the next poll picks it up.
 
     def schedule_highlight(self, *unused):
         if self.running and not self.highlight_pending.isActive():
@@ -949,7 +965,22 @@ class ViewportStyle(QtCore.QObject):
                 except (RuntimeError, ReferenceError, AttributeError):
                     continue
 
+    def poll(self):
+        """Check the views, and restyle the objects if anything they follow changed."""
+        if not self.running:
+            return
+        self.refresh_views()
+        if self.enabled and (self.stale or self.defaults != self.colour_defaults() or self.mode_changed()):
+            self.style_objects()
+        else:
+            self.highlight()
+
     def refresh(self):
+        self.refresh_views()
+        if self.active():
+            self.style_objects()
+
+    def refresh_views(self):
         if not self.running:
             return
         purge_retired()
@@ -980,13 +1011,25 @@ class ViewportStyle(QtCore.QObject):
                 record.apply()
             except (RuntimeError, ReferenceError, AttributeError):
                 continue
-        self.style_objects()
+
+    @staticmethod
+    def colour_defaults():
+        """FreeCAD's default line, point and face colours, which the style replaces."""
+        params = App.ParamGet(VIEW_PATH)
+        return ((SIMPLECAD_EDGE, unpack(params.GetUnsigned("DefaultShapeLineColor", 421075455))),
+                (unpack(params.GetUnsigned("DefaultShapeVertexColor", 421075455)),),
+                face_defaults(params, App.ParamGet(MESH_PATH)))
+
+    def mode_changed(self):
+        """Whether an object's display mode changed: nothing reports that one."""
+        parts = [(doc, obj) for doc in App.listDocuments().values() for obj in doc.Objects]
+        return any((doc.Name, obj.Name) in self.modes and
+                   self.modes[doc.Name, obj.Name] != getattr(obj.ViewObject, "DisplayMode", None)
+                   for doc, obj in self.rotation.take(parts))
 
     def style_objects(self):
-        params = App.ParamGet(VIEW_PATH)
-        line_defaults = (SIMPLECAD_EDGE, unpack(params.GetUnsigned("DefaultShapeLineColor", 421075455)))
-        point_defaults = (unpack(params.GetUnsigned("DefaultShapeVertexColor", 421075455)),)
-        shape_defaults = face_defaults(params, App.ParamGet(MESH_PATH))
+        self.defaults = line_defaults, point_defaults, shape_defaults = self.colour_defaults()
+        modes = {}
         targets, palette = current_targets(), {}
         present = set()
         for doc in App.listDocuments().values():
@@ -1007,7 +1050,7 @@ class ViewportStyle(QtCore.QObject):
                     known = parts[obj.Name]
                     faces = known[1]
                     lying = not faces and self.lies_on(doc, obj, known, shown)
-                    mode = view.DisplayMode
+                    mode = modes[doc.Name, obj.Name] = view.DisplayMode
                     line, point = tuple(view.LineColor[:3]), tuple(view.PointColor[:3])
                     colours = (edge_colour(line, line_defaults, faces or lying, mode),
                                None if faces else edge_colour(point, point_defaults, lying, mode))
@@ -1036,8 +1079,10 @@ class ViewportStyle(QtCore.QObject):
                 face = self.mesh_face(obj, targets, palette) if mesh else self.face
                 for recolour in entry[3]:
                     recolour.apply(face if faces else None, shape_defaults)
+        self.modes = modes
         for key in set(self.styled) - present:
             self.release_object(key)
+        self.stale = False
         self.highlight(targets, palette)
 
     def known(self, doc, obj):

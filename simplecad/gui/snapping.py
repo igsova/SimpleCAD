@@ -409,7 +409,8 @@ class ObjectSnaps:
     previous collection and only new pieces are sampled. Collection runs in
     slices so warm-up can spread it over idle time.
     """
-    SLICE = 256
+    # A curved face takes most of a millisecond: keep a slice well under a frame.
+    SLICE = 16
 
     def __init__(self, key, obj, shape, hidden, options, previous=None):
         self.key, self.obj, self.shape, self.hidden, self.options = key, obj, shape, hidden, options
@@ -428,6 +429,15 @@ class ObjectSnaps:
         while not self.done:
             self.step()
 
+    def listed(self, kind):
+        """The shape's faces or edges. Listing thousands at once takes half a second."""
+        result = []
+        for i in range(1, self.shape.countElement(kind) + 1):
+            if i % self.SLICE == 0:
+                yield
+            result.append(self.shape.getElement(kind + str(i)))
+        return result
+
     def collect(self, previous):
         centers, segments = self.options[1], self.options[3]
         shape, hidden = self.shape, self.hidden
@@ -435,7 +445,7 @@ class ObjectSnaps:
         old_faces = previous.face_data if previous is not None else {}
         old_edges = previous.edge_data if previous is not None else {}
         hidden_edges, hidden_vertices = visibility.hidden_elements(shape, hidden)
-        faces = shape.Faces
+        faces = yield from self.listed("Face")
         yield
         self.start()
         bounds, planar = [], []
@@ -446,7 +456,7 @@ class ObjectSnaps:
             bounds.append(data[4])
             planar.append(data[0])
             self.add_face(face, data, visible=i not in hidden)
-        edges = shape.Edges
+        edges = yield from self.listed("Edge")
         yield
         for i, edge in enumerate(edges, 1):
             if i % self.SLICE == 0:

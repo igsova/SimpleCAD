@@ -8,9 +8,13 @@ import FreeCADGui as Gui
 from .. import ROOT
 from ..mesh.conversion import is_mesh
 from ..document import visibility, operations, appearance, locking
+from . import command_state
+from .polling import Rotation
 from .qt import QtCore, QtGui, QtWidgets
 
 ROLE = QtCore.Qt.UserRole
+FACE_ROW = QtCore.Qt.ItemIsEnabled | QtCore.Qt.ItemIsSelectable
+ROWS = 1000  # face rows styled in one go, about 40 ms
 
 
 def alive(widget):
@@ -45,6 +49,10 @@ class FaceBrowser(QtCore.QObject):
         self.busy = False
         self.chosen = self.hovered = None
         self.invalidated = set()
+        self.changed = None  # objects to restyle, by name; None is all
+        self.whole = True  # check every object, not only a share of them
+        self.unstyled = set()  # objects with more rows than one go styles
+        self.rotation = Rotation()
         self.eye_pressed = None
         self.locks = {state: QtGui.QIcon(str(ROOT / 'Resources' / 'icons' / ('lock-'+state+'.svg'))) for state in ('open','closed')}
         self.lock_pressed = None
@@ -55,10 +63,10 @@ class FaceBrowser(QtCore.QObject):
                      for name in ('open', 'closed')}
         self.pending = QtCore.QTimer(self)
         self.pending.setSingleShot(True)
-        self.pending.timeout.connect(self.refresh)
+        self.pending.timeout.connect(self.update)
         self.poll = QtCore.QTimer(self)
         self.poll.setInterval(500)
-        self.poll.timeout.connect(self.refresh)
+        self.poll.timeout.connect(self.update)
 
     def start(self):
         if self.running:
@@ -151,18 +159,30 @@ class FaceBrowser(QtCore.QObject):
         if self.running and not self.pending.isActive():
             self.pending.start(0)
 
-    slotCreatedObject = schedule
-    slotDeletedObject = schedule
-    slotRecomputedDocument = schedule
-    slotUndoDocument = schedule
-    slotRedoDocument = schedule
-    slotFinishRestoreDocument = schedule
-    slotActivateDocument = schedule
-    slotDeletedDocument = schedule
-    addSelection = schedule
-    removeSelection = schedule
-    clearSelection = schedule
-    setSelection = schedule
+    def document_changed(self, *unused):
+        self.whole = True
+        self.schedule()
+
+    def slotFinishRestoreDocument(self, doc):
+        self.changed = None
+        self.document_changed()
+
+    slotCreatedObject = document_changed
+    slotDeletedObject = document_changed
+    slotRecomputedDocument = document_changed
+    slotUndoDocument = document_changed
+    slotRedoDocument = document_changed
+    slotActivateDocument = document_changed
+    slotDeletedDocument = document_changed
+
+    def selection_changed(self, *unused):
+        command_state.expire()
+        self.schedule()
+
+    addSelection = selection_changed
+    removeSelection = selection_changed
+    clearSelection = selection_changed
+    setSelection = selection_changed
 
     def slotChangedObject(self, obj, prop):
         if self.running and prop == 'Shape' and obj.Document.Name == self.doc_name:
@@ -174,9 +194,22 @@ class FaceBrowser(QtCore.QObject):
             if self.chosen and self.chosen[:2] == (self.doc_name, obj.Name):
                 self.chosen = None
             self.clear_hover()
+        if prop == 'Tip':
+            self.changed = None  # A body's old and new tip change their icons.
+        elif self.changed is not None:
+            self.changed.add(obj.Name)
         self.schedule()
 
     def refresh(self):
+        """Bring every row up to date."""
+        self.whole = True
+        self.update()
+
+    def update(self):
+        """Bring the rows up to date that a document reported, or all when one
+        gained, lost or recomputed objects. The poll looks at a share of the
+        others, for view properties, which no observer reports.
+        """
         if not self.running or self.busy:
             return
         if not alive(self.tree) or (self.native is not None and not alive(self.native)):
@@ -205,28 +238,44 @@ class FaceBrowser(QtCore.QObject):
             if name != self.doc_name or not self.tree.topLevelItemCount():
                 self.clear_hover()
                 self.tree.clear(); self.records.clear(); self.chosen = None
-                self.doc_name = name
+                self.doc_name, self.whole = name, True
                 self.root = QtWidgets.QTreeWidgetItem(self.tree, [doc.Label if doc else 'No model open'])
                 self.root.setFlags(QtCore.Qt.ItemIsEnabled)
                 self.root.setExpanded(True)
             if doc is None:
                 return
             self.root.setText(0, doc.Label)
-            present = set()
-            for obj in doc.Objects:
+            # Everything again should this refresh fail partway.
+            changed, self.changed = self.changed, None
+            whole, self.whole = self.whole or changed is None, False
+            if changed is not None:
+                changed |= self.unstyled
+            self.unstyled = set()
+            shown = doc.Objects
+            if not whole:
+                share = {obj.Name: obj for obj in self.rotation.take(shown)}
+                share.update((name, doc.getObject(name)) for name in changed)
+                shown = [obj for obj in share.values() if obj is not None]
+            present, gone = set(), set()
+            for obj in shown:
                 mesh = is_mesh(obj)
-                if not mesh and (not hasattr(obj, 'Shape') or obj.Shape.isNull()):
+                shape = None if mesh else getattr(obj, 'Shape', None)
+                if not mesh and (shape is None or shape.isNull()):
+                    gone.add(obj.Name)
                     continue
                 present.add(obj.Name)
-                shape = None if mesh else obj.Shape
                 record = self.records.get(obj.Name)
+                state = obj.ViewObject, obj.Label, self.style(obj)
+                if (record is not None and record.get('state') == state and (mesh or shape.isSame(record['shape']))
+                        and changed is not None and obj.Name not in changed):
+                    continue  # Restyling every row on each poll scales with the model.
                 if record is None:
                     item = QtWidgets.QTreeWidgetItem(self.root)
                     item.setData(0, ROLE, (name, obj.Name, ''))
-                    item.setFlags(QtCore.Qt.ItemIsEnabled | QtCore.Qt.ItemIsSelectable)
+                    item.setFlags(FACE_ROW)
                     record = self.records[obj.Name] = {'item': item, 'shape': None}
                 item = record['item']
-                record['mesh'] = mesh
+                record['mesh'], record['state'] = mesh, state
                 if mesh:
                     item.setChildIndicatorPolicy(QtWidgets.QTreeWidgetItem.DontShowIndicator)
                     item.setText(0, obj.Label + ' (mesh)')
@@ -240,28 +289,42 @@ class FaceBrowser(QtCore.QObject):
                 if record['shape'] is None or not shape.isSame(record['shape']):
                     if self.chosen and self.chosen[:2] == (name, obj.Name):
                         self.chosen = None
+                    # A moved shape keeps its faces and their numbers.
+                    moved = record['shape'] is not None and shape.isPartner(record['shape'])
                     record['shape'] = shape
-                    record['face_count'] = shape.countElement('Face')
-                    record.pop('style', None)
-                    if item.childCount():
-                        # Row i always shows Face i+1. Keep the rows and only
-                        # add or drop the difference: recreating thousands of
-                        # them after every edit stalls the window.
-                        self.resize_rows(obj.Name)
-                    elif item.isExpanded():
-                        self.populate(obj.Name)
+                    if not moved:
+                        record['face_count'] = shape.countElement('Face')
+                        record.pop('style', None)
+                        record.pop('resume', None)
+                        if item.childCount():
+                            # Row i always shows Face i+1. Keep the rows and only
+                            # add or drop the difference: recreating thousands of
+                            # them after every edit stalls the window.
+                            self.resize_rows(obj.Name)
+                        elif item.isExpanded():
+                            self.populate(obj.Name)
                 count = record['face_count']
                 item.setChildIndicatorPolicy(QtWidgets.QTreeWidgetItem.ShowIndicator if count else QtWidgets.QTreeWidgetItem.DontShowIndicator)
                 item.setToolTip(0, '%s · %d faces%s\nExpand to select individual faces. Click an eye to show or hide; Space toggles selected rows.' %
                                (obj.Label, count, '' if obj.ViewObject.Visibility else ' · hidden'))
                 self.update_eyes(obj, item)
-            for key in set(self.records) - present:
+            self.changed = set()
+            for key in set(self.records) - present if whole else gone.intersection(self.records):
                 item = self.records.pop(key)['item']
                 self.root.takeChild(self.root.indexOfChild(item))
             self.sync_selection()
         finally:
             del blocker
             self.busy = False
+
+    def style(self, obj):
+        """What an object's row and its faces' rows show besides shape and name."""
+        view = obj.ViewObject
+        revision = appearance.revision(obj)
+        if revision is None:
+            revision = appearance.fingerprint(getattr(view, 'ShapeAppearance', ()))
+        return (view.Visibility, getattr(view, visibility.PROPERTY, ''), locking.whole(obj),
+                getattr(obj, locking.FACES, ''), revision, self.tree.palette().cacheKey())
 
     def populate(self, name):
         record = self.records[name]
@@ -273,15 +336,18 @@ class FaceBrowser(QtCore.QObject):
         if obj: self.update_eyes(obj, item)
 
     def add_rows(self, name, item, first, last):
+        rows = []
         for i in range(first, last + 1):
             sub = 'Face%d' % i
-            child = QtWidgets.QTreeWidgetItem(item, ['Face %d' % i])
+            child = QtWidgets.QTreeWidgetItem(['Face %d' % i])
             child.setData(0, ROLE, (self.doc_name, name, sub))
-            child.setFlags(QtCore.Qt.ItemIsEnabled | QtCore.Qt.ItemIsSelectable)
+            child.setFlags(FACE_ROW)
             child.setIcon(0, self.face_icon)
             # Compute geometric details only for the row being inspected.
             # Integrating thousands of face areas on every edit stalls redraw.
             child.setToolTip(0, 'Click to select; hover to locate it in the model.')
+            rows.append(child)
+        item.addChildren(rows)
 
     def resize_rows(self, name):
         record = self.records[name]
@@ -301,15 +367,10 @@ class FaceBrowser(QtCore.QObject):
             item.setForeground(0, self.tree.palette().brush(QtGui.QPalette.Text if visible else QtGui.QPalette.PlaceholderText))
             return
         record = self.records.get(obj.Name)
-        style = (item.childCount(), obj.ViewObject.Visibility,
-                 getattr(obj.ViewObject, visibility.PROPERTY, ''), locking.whole(obj),
-                 getattr(obj, locking.FACES, ''),
-                 appearance.fingerprint(getattr(obj.ViewObject, 'ShapeAppearance', ())),
-                 self.tree.palette().cacheKey())
-        if record is not None and record.get('style') == style:
-            return
-        if record is not None:
+        style = item.childCount(), self.style(obj)
+        if record is not None and record.pop('style', None) == style:
             record['style'] = style
+            return
         locked = locking.whole(obj)
         protected, stale = locking.state(obj)
         self.update_lock(item, locked or stale, False)
@@ -328,13 +389,21 @@ class FaceBrowser(QtCore.QObject):
             record['rows_palette'] = palette.cacheKey()
             rows.clear()
         brushes = {True: palette.brush(QtGui.QPalette.Text), False: palette.brush(QtGui.QPalette.PlaceholderText)}
-        for i in range(item.childCount()):
+        # Thousands of rows are styled over several turns of the event loop.
+        resume, left = record.pop('resume', None) if record is not None else None, ROWS
+        for i in range(resume[1] if resume and resume[0] == style else 0, item.childCount()):
             swatch = faces[i] if i < len(faces) else None
             shown = visible and i+1 not in hidden
             state = (locked or stale or i+1 in protected, locked or stale, shown, visible,
                      None if swatch is None else (tuple(swatch['color']) if swatch['color'] else None, swatch['opacity']))
             if i < len(rows) and rows[i] == state:
                 continue
+            if not left and record is not None:
+                record['resume'] = style, i
+                self.unstyled.add(obj.Name)
+                self.schedule()
+                return
+            left -= 1
             child = item.child(i)
             self.update_lock(child, state[0], state[1])
             child.setIcon(1, self.eyes['open' if shown else 'closed'])
@@ -346,6 +415,8 @@ class FaceBrowser(QtCore.QObject):
                 rows[i] = state
             else:
                 rows.append(state)
+        if record is not None:
+            record['style'] = style
 
     def update_lock(self, item, locked, inherited):
         item.setIcon(3, self.locks['closed' if locked else 'open'])
@@ -463,14 +534,18 @@ class FaceBrowser(QtCore.QObject):
             self.chosen = None
         desired = set()
         selected = QtCore.QItemSelection()
-        for name, record in self.records.items():
-            item = record['item']
+        owned = {}
+        for key in keys:
+            if key[0] == self.doc_name and key[1] in self.records:
+                owned.setdefault(key[1], set()).add(key)
+        for name, own in owned.items():
+            item = self.records[name]['item']
             owner = (self.doc_name, name, '')
-            if owner in keys:
+            if owner in own:
                 desired.add(owner)
                 index = self.tree.indexFromItem(item)
                 selected.select(index, index)
-            face_keys = {key for key in keys if key[:2] == (self.doc_name, name) and key[2].startswith('Face')}
+            face_keys = {key for key in own if key[2].startswith('Face')}
             if face_keys:
                 self.populate(name)
                 item.setExpanded(True)
