@@ -1,4 +1,5 @@
 """Native, saved face materials. Surface opacity is the inverse of transparency."""
+import itertools
 import math
 import re
 import FreeCAD as App
@@ -6,6 +7,98 @@ from . import operations
 
 FIELDS = ('DiffuseColor', 'AmbientColor', 'SpecularColor', 'EmissiveColor', 'Shininess', 'Transparency')
 _previewing = set()
+_watches = {}
+_revisions = itertools.count(1)
+
+
+class Watch:
+    """Counts what FreeCAD or a preview writes to one object's face material.
+
+    FreeCAD reports no document change for a view property, and reading a
+    painted part's material list takes one Python object per face. Its native
+    material node is written with every change, also by Undo, so an unchanged
+    revision means the list need not be read again.
+    """
+    def __init__(self, view):
+        self.view, self.node, self.revision = view, None, None
+        nodes = named_nodes(view.RootNode, 'ShapeMaterial')
+        if len(nodes) != 1:
+            return  # A container also shows its children's materials.
+        from pivy import coin
+        self.node = nodes[0]
+        self.node.ref()  # borrowed from a view provider, which an Undo can delete first
+        self.revision = next(_revisions)
+        self.sensor = coin.SoNodeSensor(self.touched, None)
+        # Immediate: a refresh in the same turn must already see the change.
+        self.sensor.setPriority(0)
+        self.sensor.attach(self.node)
+
+    def touched(self, *unused):
+        self.revision = next(_revisions)
+
+    def close(self):
+        if self.node is not None:
+            self.sensor.detach()
+            self.node.unref()
+            self.node = None
+
+
+def revision(obj):
+    """A number that changes whenever the object's face material is written.
+
+    None if that cannot be told: read the materials then.
+    """
+    if not obj.isDerivedFrom('Part::Feature'):
+        return None
+    key, view = (obj.Document.Name, obj.Name), obj.ViewObject
+    watch = _watches.get(key)
+    if watch is None or watch.view is not view:
+        if watch is not None:
+            watch.close()
+        watch = _watches[key] = Watch(view)
+    return watch.revision
+
+
+def forget(document=None):
+    """Let go of a closing document's materials, or of those whose object is gone."""
+    documents = App.listDocuments()
+    for key in list(_watches):
+        gone = (key[0] == document if document is not None else
+                key[0] not in documents or documents[key[0]].getObject(key[1]) is None)
+        if gone:
+            _watches.pop(key).close()
+
+
+def find_nodes(root, prepare):
+    """Distinct nodes below ``root``, hidden display modes included.
+
+    Coin searches natively; visiting every child from Python takes several
+    milliseconds an object.
+    """
+    from pivy import coin
+    action = coin.SoSearchAction()
+    prepare(action)
+    action.setInterest(coin.SoSearchAction.ALL)
+    action.setSearchingAll(True)
+    action.apply(root)
+    paths, found = action.getPaths(), []
+    for index in range(paths.getLength()):
+        node = paths[index].getTail()
+        # Display modes share nodes; visit each once.
+        if not any(node == known for known in found):
+            found.append(node)
+    return found
+
+
+def named_nodes(root, name):
+    from pivy import coin
+    return find_nodes(root, lambda action: action.setName(coin.SbName(name)))
+
+
+def typed_nodes(root, name):
+    from pivy import coin
+    kind = coin.SoType.fromName(name)
+    return [] if kind.isBad() else find_nodes(root, lambda action: action.setType(kind))
 
 
 def clone(material):
@@ -65,7 +158,7 @@ def describe_all(obj):
     values = getattr(obj.ViewObject, 'ShapeAppearance', None)
     if values is None:
         return None, ()
-    count = len(obj.Shape.Faces)
+    count = obj.Shape.countElement('Face')
     if not count or not values:
         return None, ()
     if len(values) == 1:
@@ -182,7 +275,7 @@ def sync_transparency(obj):
     if (obj.Document.Name, obj.Name) in _previewing:
         return
     values = obj.ViewObject.ShapeAppearance
-    if len(values) <= 1 or len(values) != len(obj.Shape.Faces):
+    if len(values) <= 1 or len(values) != obj.Shape.countElement('Face'):
         return
     expected = tuple(m.Transparency for m in values)
     for node in face_material_nodes(obj.ViewObject.RootNode):

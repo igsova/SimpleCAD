@@ -217,8 +217,9 @@ _expires = 0
 def current(fresh=False):
     """One lightweight snapshot for a batch of IsActive polls, not per button.
 
-    Clicks and context menus always ask for a fresh snapshot. The short cache
-    also expires after document/visibility/lock changes without extra observers.
+    Clicks and context menus always ask for a fresh snapshot, and a changed
+    selection expires it. The short cache also expires after document,
+    visibility and lock changes without extra observers.
     """
     global _cached, _expires
     now = time.monotonic()
@@ -230,6 +231,12 @@ def current(fresh=False):
             _cached = Context()
         _expires = now + .1
     return _cached
+
+
+def expire():
+    """Ask again on the next poll: the selection changed."""
+    global _expires
+    _expires = 0
 
 
 def surface_reason(key, selected):

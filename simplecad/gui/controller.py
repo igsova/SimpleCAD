@@ -12,7 +12,7 @@ from ..document import guides, operations as ops
 from . import clipboard, snapping
 from .snapping import Snapper, pick, ray, screen, pull_drag, snap_pull, shared_picks
 from .previews.overlay import Preview, edges, outline
-from .qt import QtCore, QtWidgets
+from .qt import QtCore, QtGui, QtWidgets
 from .size_input import SizeInput
 from .status_bar import Controls
 
@@ -75,7 +75,7 @@ class Controller(QtCore.QObject):
         self.warmup = QtCore.QTimer(self)
         self.warmup.setSingleShot(True)
         self.warmup.timeout.connect(self.warm_snaps)
-        self.warm_work = self.warm_doc = None
+        self.warm_work = self.warm_doc = self.warm_pointer = None
         # A continuing surface Line meshes its guide after the edit is drawn.
         self.guide_timer = QtCore.QTimer(self)
         self.guide_timer.setSingleShot(True)
@@ -109,7 +109,9 @@ class Controller(QtCore.QObject):
             if self.warm_work is None or self.warm_doc != doc:
                 self.warm_doc = doc
                 self.warm_work = snapping.warm(doc, snapping.snap_options(preferences.load()))
-            deadline = time.perf_counter() + .012
+            # A moving pointer orbits, hovers and aims: leave it most of each frame.
+            pointer, self.warm_pointer = self.warm_pointer, QtGui.QCursor.pos()
+            deadline = time.perf_counter() + (.012 if pointer == self.warm_pointer else .003)
             while time.perf_counter() < deadline:
                 next(self.warm_work)
         except StopIteration:

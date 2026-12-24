@@ -12,6 +12,7 @@ from pivy import coin
 from .qt import QtCore
 from ..document import visibility, appearance
 from . import surface_display, snapping
+from .polling import Rotation
 from ..core import geometry
 
 
@@ -36,29 +37,12 @@ def mask_indices(values, seams, edge_count):
 
 
 def edge_nodes(root):
-    """Shared nodes occur in both Flat Lines and Wireframe; visit each once."""
-    found = []
-    def visit(node):
-        if str(node.getTypeId().getName()) == "SoBrepEdgeSet":
-            if not any(node == existing for existing in found):
-                found.append(node)
-        elif hasattr(node, "getNumChildren"):
-            for index in range(node.getNumChildren()):
-                visit(node.getChild(index))
-    visit(root)
-    return found
+    """Shared nodes occur in both Flat Lines and Wireframe; each is listed once."""
+    return appearance.typed_nodes(root, 'SoBrepEdgeSet')
 
 
 def face_nodes(root):
-    found = []
-    def visit(node):
-        if str(node.getTypeId().getName()) == 'SoBrepFaceSet':
-            if not any(node == existing for existing in found):
-                found.append(node)
-        elif hasattr(node, 'getNumChildren'):
-            for i in range(node.getNumChildren()): visit(node.getChild(i))
-    visit(root)
-    return found
+    return appearance.typed_nodes(root, 'SoBrepFaceSet')
 
 
 def mask_faces(values, counts, hidden):
@@ -84,7 +68,10 @@ class EdgeMask:
         self.node = node
         self.original = None
         self.filtered = None
+        self.applied = None
         self.sensor = coin.SoFieldSensor(lambda *unused: changed(), None)
+        # Immediate: a refresh in the same turn must already see the change.
+        self.sensor.setPriority(0)
         self.sensor.attach(node.coordIndex)
 
     def write(self, values):
@@ -97,10 +84,13 @@ class EdgeMask:
 
     def apply(self, seams, edge_count):
         current = tuple(self.node.coordIndex.getValues())
+        wanted = frozenset(seams), edge_count
         if current != self.filtered:
             self.original = current
+        elif wanted == self.applied:
+            return
         filtered = mask_indices(self.original, seams, edge_count)
-        self.filtered = filtered
+        self.filtered, self.applied = filtered, wanted
         if current != filtered:
             self.write(filtered)
 
@@ -168,6 +158,7 @@ class SeamDisplay(QtCore.QObject):
         self.records = {}
         self.appearances = {}
         self.topology = {}
+        self.done = {}
         self.highlight_pending = QtCore.QTimer(self)
         self.highlight_pending.setSingleShot(True)
         self.highlights = surface_display.Highlights(self.schedule_highlights)
@@ -175,10 +166,11 @@ class SeamDisplay(QtCore.QObject):
         self.pending = QtCore.QTimer(self)
         self.pending.setSingleShot(True)
         self.pending.timeout.connect(self.refresh)
-        # Covers a recreated view/scene graph, even without a document edit.
+        # Covers view properties, which no document observer reports.
+        self.rotation = Rotation()
         self.fallback = QtCore.QTimer(self)
         self.fallback.setInterval(500)
-        self.fallback.timeout.connect(self.refresh)
+        self.fallback.timeout.connect(self.poll)
 
     def start(self, show_seams=False):
         self.show_seams = show_seams
@@ -205,6 +197,7 @@ class SeamDisplay(QtCore.QObject):
         self.records.clear()
         self.appearances.clear()
         self.topology.clear()
+        self.done.clear()
         self.highlights.prune(set())
 
     def schedule_highlights(self, *unused):
@@ -244,6 +237,7 @@ class SeamDisplay(QtCore.QObject):
 
     def slotDeletedDocument(self, doc):
         from ..document import locking
+        appearance.forget(doc.Name)
         locking.forget_document(doc.Name)
         visibility.forget_document(doc.Name)
         snapping.forget_document(doc.Name)
@@ -253,77 +247,114 @@ class SeamDisplay(QtCore.QObject):
         curvature_ui.forget_document(doc.Name)
         self.appearances = {key: value for key, value in self.appearances.items() if key[0] != doc.Name}
         self.topology = {key: value for key, value in self.topology.items() if key[0] != doc.Name}
+        self.done = {key: value for key, value in self.done.items() if key[0] != doc.Name}
         self.highlights.prune({key for key in self.highlights.records if key[0] != doc.Name})
         # Detach while its scene graph is still alive.
         for key in list(self.records):
             if key[0] == doc.Name:
                 self.close_record(self.records.pop(key))
 
+    def touched(self, key):
+        """FreeCAD rewrote an object's display arrays: mask them again."""
+        self.done.pop(key, None)
+        self.schedule()
+
+    def state(self, obj):
+        """All that an object's display follows besides its shape."""
+        view = obj.ViewObject
+        return obj, view, self.show_seams, getattr(view, visibility.PROPERTY, ''), appearance.revision(obj)
+
+    @staticmethod
+    def objects():
+        return [(doc.Name, obj) for doc in App.listDocuments().values() for obj in doc.Objects]
+
+    def check(self, objects):
+        """Sync those of the objects that changed; the keys of all that are drawn."""
+        drawn = set()
+        for doc_name, obj in objects:
+            if obj.TypeId != "Part::Feature":
+                continue
+            shape = obj.Shape
+            if shape.isNull():
+                continue
+            key = (doc_name, obj.Name)
+            drawn.add(key)
+            # Read before syncing, which can itself write the material.
+            state = self.state(obj)
+            done = self.done.pop(key, None)
+            if done is None or done[0] != state or not shape.isSame(done[1]):
+                self.sync(key, obj, shape)
+            if key not in appearance._previewing and state[-1] is not None:
+                self.done[key] = state, shape
+        return drawn
+
     def refresh(self):
         if not self.running:
             return
-        present = set()
-        styled = set()
-        for doc in App.listDocuments().values():
-            for obj in doc.Objects:
-                if obj.TypeId != "Part::Feature" or obj.Shape.isNull():
-                    continue
-                key = (doc.Name, obj.Name)
-                styled.add(key)
-                self.appearances[key] = appearance.sync_display(obj, self.appearances.get(key))
-                mixed = surface_display.mixed_opacity(obj.ViewObject.ShapeAppearance)
-                if key in appearance._previewing:
-                    for material in appearance.face_material_nodes(obj.ViewObject.RootNode):
-                        alpha = tuple(material.transparency.getValues())
-                        mixed = mixed or len(set(alpha)) > 1
-                self.highlights.sync(obj, mixed)
-                shape = obj.Shape
-                hidden = visibility.hidden_faces(obj)
-                cached = self.topology.get(key)
-                if cached is None or cached[0] != obj or not shape.isSame(cached[1]):
-                    cached = (obj, shape, geometry.seam_indices(shape))
-                    self.topology[key] = cached
-                seams = set() if self.show_seams else cached[2]
-                if not hidden and not seams:
-                    continue
-                present.add(key)
-                record = self.records.get(key)
-                if record is not None and (not shape.isSame(record['shape']) or record['hidden'] != hidden):
-                    self.close_record(record)
-                    record = None
-                if record is None:
-                    record = {'shape': shape, 'hidden': hidden, 'masks': [], 'object': obj}
-                    self.records[key] = record
-                    hidden_edges, hidden_vertices = visibility.hidden_elements(shape, hidden)
-                    record['edges'] = {i-1 for i in hidden_edges}
-                    record['vertices'] = hidden_vertices
-                    if hidden_vertices:
-                        record['masks'].append(PointMask(obj.ViewObject.RootNode, hidden_vertices, len(shape.Vertexes)))
-                blocked_edges = seams | record['edges']
-                nodes = edge_nodes(obj.ViewObject.RootNode) if blocked_edges else []
-                faces = face_nodes(obj.ViewObject.RootNode) if hidden else []
-                retained = []
-                for mask in record['masks']:
-                    if isinstance(mask, PointMask) or any(mask.node == node for node in nodes+faces):
-                        retained.append(mask)
-                    else:
-                        mask.close()
-                for node in nodes+faces:
-                    if not any(isinstance(mask, EdgeMask) and mask.node == node for mask in retained):
-                        retained.append((FaceMask if any(node == face for face in faces) else EdgeMask)(node, self.schedule))
-                record['masks'] = retained
-                for mask in retained:
-                    if isinstance(mask, FaceMask):
-                        mask.apply(hidden, len(shape.Faces))
-                    elif isinstance(mask, EdgeMask):
-                        if tuple(mask.node.coordIndex.getValues()) != mask.filtered:
-                            self.clear_seam_highlights(obj, blocked_edges)
-                        mask.apply(blocked_edges, len(shape.Edges))
-        for key in set(self.records) - present:
+        styled = self.check(self.objects())
+        for key in set(self.records) - styled:
             self.close_record(self.records.pop(key))
-        for key in set(self.appearances) - styled:
-            del self.appearances[key]
-        for key in set(self.topology) - styled:
-            del self.topology[key]
+        for cache in (self.appearances, self.topology, self.done):
+            for key in set(cache) - styled:
+                del cache[key]
+        appearance.forget()
         self.highlights.prune(styled)
         self.highlights.refresh()
+
+    def poll(self):
+        self.check(self.rotation.take(self.objects()))
+        self.highlights.refresh()
+
+    def sync(self, key, obj, shape):
+        """Bring one object's native display up to date."""
+        view = obj.ViewObject
+        self.appearances[key] = appearance.sync_display(obj, self.appearances.get(key))
+        mixed = surface_display.mixed_opacity(view.ShapeAppearance)
+        if key in appearance._previewing:
+            for material in appearance.face_material_nodes(view.RootNode):
+                alpha = tuple(material.transparency.getValues())
+                mixed = mixed or len(set(alpha)) > 1
+        self.highlights.sync(obj, mixed)
+        hidden = visibility.hidden_faces(obj)
+        cached = self.topology.get(key)
+        if cached is None or cached[0] != obj or not shape.isSame(cached[1]):
+            # A moved shape keeps its edges and their numbers.
+            moved = cached is not None and shape.isPartner(cached[1])
+            cached = (obj, shape, cached[2] if moved else geometry.seam_indices(shape))
+            self.topology[key] = cached
+        seams = set() if self.show_seams else cached[2]
+        record = self.records.get(key)
+        if record is not None and (not (hidden or seams) or record['view'] is not view or
+                                   record['hidden'] != hidden or not shape.isPartner(record['shape'])):
+            self.close_record(self.records.pop(key))
+            record = None
+        if not hidden and not seams:
+            return
+        if record is None:
+            record = {'shape': shape, 'hidden': hidden, 'masks': [], 'view': view}
+            self.records[key] = record
+            hidden_edges, hidden_vertices = visibility.hidden_elements(shape, hidden)
+            record['edges'] = {i-1 for i in hidden_edges}
+            if hidden_vertices:
+                record['masks'].append(PointMask(view.RootNode, hidden_vertices, len(shape.Vertexes)))
+        blocked_edges = seams | record['edges']
+        nodes = edge_nodes(view.RootNode) if blocked_edges else []
+        faces = face_nodes(view.RootNode) if hidden else []
+        retained = []
+        for mask in record['masks']:
+            if isinstance(mask, PointMask) or any(mask.node == node for node in nodes+faces):
+                retained.append(mask)
+            else:
+                mask.close()
+        for node in nodes+faces:
+            if not any(isinstance(mask, EdgeMask) and mask.node == node for mask in retained):
+                kind = FaceMask if any(node == face for face in faces) else EdgeMask
+                retained.append(kind(node, lambda: self.touched(key)))
+        record['masks'] = retained
+        for mask in retained:
+            if isinstance(mask, FaceMask):
+                mask.apply(hidden, shape.countElement('Face'))
+            elif isinstance(mask, EdgeMask):
+                if tuple(mask.node.coordIndex.getValues()) != mask.filtered:
+                    self.clear_seam_highlights(obj, blocked_edges)
+                mask.apply(blocked_edges, shape.countElement('Edge'))
